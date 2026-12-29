@@ -48,6 +48,7 @@ class PoolBase(ABC, EventLoopMixin, Generic[T]):
         "_closed",
         "_close_lock",
         "_create_slots",
+        "_drained",
         "_instances",
         "_recycle",
         "_recycle_bin",
@@ -60,7 +61,7 @@ class PoolBase(ABC, EventLoopMixin, Generic[T]):
     ) + EventLoopMixin.__slots__
 
     _tasks: set[Any]
-    _used: set[Any]
+    _used: dict[T, asyncio.Task[Any] | None]
     _instances: asyncio.Queue
     _recycle_bin: asyncio.Queue
 
@@ -71,6 +72,7 @@ class PoolBase(ABC, EventLoopMixin, Generic[T]):
 
         self._maxsize = maxsize
         self._closed = False
+        self._drained = asyncio.Event()
         self._close_lock = asyncio.Lock()
         self._instances = asyncio.Queue()
         self._recycle_bin = asyncio.Queue()
@@ -84,7 +86,7 @@ class PoolBase(ABC, EventLoopMixin, Generic[T]):
         self._recycle = recycle
 
         self._tasks = set()
-        self._used = set()
+        self._used = {}
 
         self._recycle_times: defaultdict[float, Any] = defaultdict(
             self.loop.time
@@ -146,9 +148,6 @@ class PoolBase(ABC, EventLoopMixin, Generic[T]):
         if instance in self._recycle_times:
             self._recycle_times.pop(instance)
 
-        if instance in self._used:
-            self._used.discard(instance)
-
         self._recycle_bin.put_nowait(instance)
 
     async def __create_new_instance(self) -> None:
@@ -197,15 +196,21 @@ class PoolBase(ABC, EventLoopMixin, Generic[T]):
                     self.__recycle_instance(instance)
 
             if valid and not self._closed:
-                self._used.add(instance)
+                self._used[instance] = asyncio.current_task()
                 return instance
 
         raise RuntimeError("Pool is closed")
 
     async def __release(self, instance: Any) -> None:
-        if self._closed:
+        if instance not in self._used:
             return
-        self._used.discard(instance)
+        del self._used[instance]
+        if self._closed:
+            self._len -= 1
+            self._recycle_bin.put_nowait(instance)
+            if not self._used:
+                self._drained.set()
+            return
 
         if self._recycle and self._recycle_times[instance] < self.loop.time():
             self.__recycle_instance(instance)
@@ -217,16 +222,41 @@ class PoolBase(ABC, EventLoopMixin, Generic[T]):
     def acquire(self) -> AbstractAsyncContextManager[T]:
         return ContextManager(self.__acquire, self.__release)
 
-    async def close(self, timeout: Number | None = None) -> None:
-        """Stop checkouts and destroy idle and borrowed instances."""
-        async with asyncio.timeout(timeout), self._close_lock:
-            if not self._closed:
-                self._closed = True
-                self._semaphore.release()
+    async def close(
+        self, timeout: Number | None = None, *, grace_period: Number | None = 0
+    ) -> None:
+        """Stop checkouts, optionally wait for returns, then destroy instances.
 
+        :param timeout: Seconds allowed for cleanup after the grace period.
+        :param grace_period: Seconds to wait for borrowers. Zero closes
+            immediately and None waits indefinitely.
+        """
+        if grace_period is not None and grace_period < 0:
+            raise ValueError("grace_period must be non-negative")
+        if grace_period != 0 and asyncio.current_task() in self._used.values():
+            raise RuntimeError(
+                "Cannot wait for a resource borrowed by this task"
+            )
+
+        if not self._closed:
+            self._closed = True
+            self._semaphore.release()
+
+        try:
+            if grace_period != 0 and self._used:
+                async with asyncio.timeout(grace_period):
+                    await self._drained.wait()
+        except TimeoutError:
+            pass
+        finally:
+            await self.__finish_close(timeout)
+
+    async def __finish_close(self, timeout: Number | None) -> None:
+        async with asyncio.timeout(timeout), self._close_lock:
             for instance in self._used:
                 self._recycle_bin.put_nowait(instance)
             self._used.clear()
+            self._drained.set()
             while not self._instances.empty():
                 self._recycle_bin.put_nowait(self._instances.get_nowait())
 

@@ -362,3 +362,73 @@ async def test_pool_close_waits_for_recycling(event_loop):
     resume.set()
     await closing
     assert all(instance.result() for instance in created)
+
+
+async def test_grace_period_waits_for_all_borrowers(event_loop):
+    pool = SimplePool(maxsize=2)
+    async with pool.acquire() as first:
+        async with pool.acquire() as second:
+            closing = event_loop.create_task(pool.close(grace_period=None))
+            await asyncio.sleep(0)
+            with pytest.raises(RuntimeError, match="closed"):
+                async with pool.acquire():
+                    pytest.fail("Checkout during graceful shutdown")
+            assert not second.done()
+
+        await asyncio.sleep(0)
+        assert not closing.done()
+        assert not first.done()
+
+    await asyncio.wait_for(closing, timeout=1)
+    assert first.result() and second.result()
+    assert len(pool) == 0
+
+
+async def test_grace_period_expires(event_loop):
+    pool = SimplePool(maxsize=1)
+    async with pool.acquire() as instance:
+        closing = event_loop.create_task(pool.close(grace_period=0.05))
+        await asyncio.sleep(0)
+        assert not instance.done()
+        await asyncio.wait_for(closing, timeout=1)
+        assert instance.result() is True
+
+    await pool.close()
+    assert len(pool) == 0
+
+
+async def test_grace_period_rejects_self_wait(event_loop):
+    pool = SimplePool(maxsize=1)
+    async with pool.acquire() as instance:
+        with pytest.raises(RuntimeError, match="borrow"):
+            await pool.close(grace_period=None)
+        assert not instance.done()
+
+    async with pool.acquire() as again:
+        assert again is instance
+    await pool.close()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_interrupt_grace_period(event_loop, cancel):
+    pool = SimplePool(maxsize=1)
+    async with pool.acquire() as instance:
+        closing = event_loop.create_task(pool.close(grace_period=None))
+        await asyncio.sleep(0)
+        assert not instance.done()
+        if cancel:
+            closing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await closing
+        else:
+            await pool.close()
+            await asyncio.wait_for(closing, timeout=1)
+        assert instance.result() is True
+    assert len(pool) == 0
+
+
+async def test_invalid_grace_period(event_loop):
+    pool = SimplePool()
+    with pytest.raises(ValueError, match="grace_period"):
+        await pool.close(grace_period=-1)
+    await pool.close()

@@ -60,3 +60,20 @@ an instance after shutdown does not put it back into circulation.
 Concurrent calls to ``close()`` serialize cleanup. If the optional
 ``timeout`` expires during destruction, ``close()`` raises ``TimeoutError``
 and stops its workers. Calling ``close()`` again retries unfinished cleanup.
+
+To let borrowers finish, set the keyword-only ``grace_period`` in seconds.
+The pool stops accepting checkouts immediately. When the grace period
+expires, it destroys any instances still on loan. Set ``grace_period=None``
+to wait indefinitely. The default is zero.
+
+.. code-block:: python
+
+    # Allow 30 seconds for returns, then up to 5 seconds for cleanup.
+    await pool.close(grace_period=30, timeout=5)
+
+Only the cleanup timeout raises ``TimeoutError``. Cancelling the wait for
+returns or calling ``close()`` again without a grace period starts immediate
+cleanup. A task that still holds an instance cannot wait for its own
+return. Requesting a grace period from that task raises ``RuntimeError``
+before closing the pool. Exit the checkout first or call ``close()`` from
+a separate task.
